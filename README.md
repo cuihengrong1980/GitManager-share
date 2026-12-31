@@ -2,8 +2,9 @@
 
 ## 一、怎么启动
 
+- 直接运行：双击 `Git工程版本管理.exe`（已打包为 V1.1，免安装 Python）。
 - 源码运行：需安装 Python 3 与 Git，双击 `启动Git可视化界面.bat` 启动 V1.1。
-- 打包可执行文件：当前目录下的 `Git工程版本管理.exe` 为原版打包文件。如需生成 V1.1 可执行文件，在当前目录执行：
+- 重新打包可执行文件：在当前目录执行：
 
 ```bat
 py -3 -m pip install pyinstaller
@@ -15,7 +16,7 @@ py -3 -m PyInstaller --noconfirm --clean --workpath build --distpath . Git工程
 | 文件 | 说明 |
 | --- | --- |
 | `git_gui.py` | 工具主源码（单文件，零第三方依赖） |
-| `Git工程版本管理.exe` | 原版已打包可执行文件 |
+| `Git工程版本管理.exe` | 已打包可执行文件（V1.1） |
 | `启动Git可视化界面.bat` | 启动源码界面（V1.1） |
 | `Git工程版本管理.ico` / `.png` | 程序图标 |
 | `Git工程版本管理.spec` / `version_info.txt` | PyInstaller 打包配置与 V1.1 版本信息 |
