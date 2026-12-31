@@ -98,6 +98,18 @@ PLATFORM_SPECS = {
     },
 }
 
+CODEUP_REGIONS = [
+    ("中心版（ID/自动）", ""),
+    ("上海（cn-shanghai）", "cn-shanghai"),
+    ("杭州（cn-hangzhou）", "cn-hangzhou"),
+    ("北京（cn-beijing）", "cn-beijing"),
+    ("深圳（cn-shenzhen）", "cn-shenzhen"),
+    ("成都（cn-chengdu）", "cn-chengdu"),
+    ("香港（cn-hongkong）", "cn-hongkong"),
+]
+CODEUP_REGION_LABEL_TO_CODE = {label: code for label, code in CODEUP_REGIONS}
+CODEUP_REGION_CODE_TO_LABEL = {code: label for label, code in CODEUP_REGIONS if code}
+
 
 def format_app_title(detail=None):
     title = f"{APP_NAME} {APP_VERSION}"
@@ -738,6 +750,42 @@ def parse_codeup_org_value(value):
     if "." in first:
         return f"https://{low}"
     return first
+
+
+def compose_codeup_org_value(org_input, region_code=""):
+    """把组织短名 + 地域代码组合为地域版地址；直接粘贴网址或填中心版 ID 时原样解析。"""
+    text = str(org_input or "").strip()
+    if not text:
+        return ""
+    if "://" in text or "." in text.split("/", 1)[0]:
+        return parse_codeup_org_value(text)
+    region = str(region_code or "").strip().lower()
+    if not region:
+        return parse_codeup_org_value(text)
+    short = text.strip("/").split("/", 1)[0].strip().lower()
+    if not short:
+        return ""
+    if short.endswith(f"-{region}"):
+        return f"https://{short}.devops.aliyuncs.com"
+    return f"https://{short}-{region}.devops.aliyuncs.com"
+
+
+def split_codeup_org_for_ui(org_val):
+    """把已保存的 Codeup 组织值拆回 (短名/原值, 地域下拉标签) 便于界面回显。"""
+    default_label = CODEUP_REGIONS[0][0]
+    text = str(org_val or "").strip()
+    if not text:
+        return "", default_label
+    match = re.fullmatch(
+        r"https?://([a-z0-9-]+)-(cn-[a-z]+)\.devops\.aliyuncs\.com/?",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        short, region = match.group(1), match.group(2).lower()
+        if region in CODEUP_REGION_CODE_TO_LABEL:
+            return short, CODEUP_REGION_CODE_TO_LABEL[region]
+    return text, default_label
 
 
 def _codeup_is_region_base(org_val):
@@ -7996,12 +8044,24 @@ class GitGui(tk.Tk):
         codeup_token.insert(0, codeup.get("token", ""))
         codeup_token.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
         row += 1
-        ttk.Label(frame, text="组织域名/ID").grid(
+        ttk.Label(frame, text="组织名/地域").grid(
             row=row, column=0, sticky="w", padx=(0, 6), pady=3
         )
-        codeup_org = ttk.Entry(frame, width=42)
-        codeup_org.insert(0, str(codeup.get("org_id") or ""))
-        codeup_org.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+        saved_codeup_short, saved_codeup_region = split_codeup_org_for_ui(
+            codeup.get("org_id") or ""
+        )
+        codeup_org = ttk.Entry(frame, width=22)
+        codeup_org.insert(0, saved_codeup_short)
+        codeup_org.grid(row=row, column=1, sticky="ew", pady=3)
+        codeup_region_var = tk.StringVar(value=saved_codeup_region)
+        codeup_region_combo = ttk.Combobox(
+            frame,
+            textvariable=codeup_region_var,
+            values=[label for label, _code in CODEUP_REGIONS],
+            state="readonly",
+            width=18,
+        )
+        codeup_region_combo.grid(row=row, column=2, padx=(6, 0), sticky="e", pady=3)
         row += 1
         ttk.Label(frame, text="克隆账号（可选）").grid(
             row=row, column=0, sticky="w", padx=(0, 6), pady=3
@@ -8038,7 +8098,7 @@ class GitGui(tk.Tk):
         ttk.Label(
             frame,
             text=f"存储：{remote_storage_mode_label()}\n"
-            "令牌加密保存；Codeup 组织 ID 与克隆账号/密码留空时自动尝试用令牌识别。",
+            "令牌加密保存；Codeup 地域版填短名（如 gitmanager）并选地域，也可直接贴网址。",
             foreground=HINT_COLOR,
             font=HINT_FONT,
             wraplength=440,
@@ -8064,7 +8124,10 @@ class GitGui(tk.Tk):
                 },
                 "codeup": {
                     "token": codeup_token.get().strip(),
-                    "org_id": parse_codeup_org_value(codeup_org.get()),
+                    "org_id": compose_codeup_org_value(
+                        codeup_org.get(),
+                        CODEUP_REGION_LABEL_TO_CODE.get(codeup_region_var.get(), ""),
+                    ),
                     "clone_user": codeup_clone_user.get().strip(),
                     "clone_password": codeup_clone_password.get().strip(),
                     "backup": bool(codeup_backup.get()),
@@ -8205,8 +8268,12 @@ class GitGui(tk.Tk):
                                 foreground="#1b5e20",
                             )
                         elif errs:
+                            short_err = str(errs[0]).replace("\n", " ").strip()
+                            if len(short_err) > 48:
+                                short_err = short_err[:48] + "..."
+                            log_event(f"获取目标仓库列表失败：{errs[0]}")
                             repo_status.configure(
-                                text="列表获取失败，可手动输入仓库名",
+                                text=f"获取失败：{short_err}",
                                 foreground="#b00020",
                             )
                         else:
