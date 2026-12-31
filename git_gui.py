@@ -724,11 +724,44 @@ def parse_codeup_org_value(value):
         return ""
     if "://" in text:
         parsed = urllib.parse.urlparse(text)
-        text = parsed.path
-    text = text.strip("/")
-    if text.lower().startswith("codeup.aliyun.com/"):
-        text = text.split("/", 1)[1].strip("/")
-    return text.split("/", 1)[0].strip()
+        host = parsed.netloc.split("@")[-1].strip().lower()
+        path = parsed.path.strip("/")
+        if host and host not in ("codeup.aliyun.com", "devops.aliyun.com", "openapi-rdc.aliyuncs.com"):
+            return f"https://{host}"
+        return path.split("/", 1)[0].strip() if path else ""
+    stripped = text.strip("/")
+    first = stripped.split("/", 1)[0].strip()
+    low = first.lower()
+    if low in ("codeup.aliyun.com", "devops.aliyun.com", "openapi-rdc.aliyuncs.com"):
+        parts = stripped.split("/", 1)
+        return parts[1].split("/", 1)[0].strip() if len(parts) > 1 else ""
+    if "." in first:
+        return f"https://{low}"
+    return first
+
+
+def _codeup_is_region_base(org_val):
+    text = str(org_val or "").strip().lower()
+    return text.startswith("https://") or text.startswith("http://")
+
+
+def _codeup_repos_base_url(org_val):
+    if _codeup_is_region_base(org_val):
+        return f"{str(org_val).rstrip('/')}/oapi/v1/codeup/repositories"
+    org_q = urllib.parse.quote(str(org_val), safe="")
+    return f"{PLATFORM_SPECS['codeup']['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories"
+
+
+def _codeup_user_url(org_val=None):
+    if _codeup_is_region_base(org_val):
+        return f"{str(org_val).rstrip('/')}/oapi/v1/platform/user"
+    try:
+        cfg_org = parse_codeup_org_value((load_remote_config().get("codeup") or {}).get("org_id"))
+        if _codeup_is_region_base(cfg_org):
+            return f"{cfg_org.rstrip('/')}/oapi/v1/platform/user"
+    except Exception:
+        pass
+    return PLATFORM_SPECS["codeup"]["user_api"]
 
 
 def parse_github_owner_value(value):
@@ -1738,6 +1771,9 @@ def _codeup_repo_http_url(repo_dict, org_id, repo_name):
         if not path.endswith(".git"):
             path += ".git"
         return f"https://{host}{path}", host
+    if _codeup_is_region_base(org_id):
+        host = urllib.parse.urlparse(org_id).netloc.split("@")[-1]
+        return f"https://{host}/{repo_name}.git", host
     host = PLATFORM_SPECS["codeup"]["host"]
     return f"https://{host}/{org_id}/{repo_name}.git", host
 
@@ -1761,9 +1797,8 @@ def _codeup_git_auth(token, repo_dict, org_id, repo_name):
 
 
 def _codeup_find_repo(token, org_id, repo_name):
-    org_q = urllib.parse.quote(str(org_id), safe="")
     target_lower = str(repo_name or "").strip().lower()
-    base = f"{PLATFORM_SPECS['codeup']['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories"
+    base = _codeup_repos_base_url(org_id)
     page = 1
     while page <= 5:
         url = f"{base}?search={urllib.parse.quote(repo_name)}&page={page}&perPage=100"
@@ -1810,8 +1845,7 @@ def ensure_codeup_repo(token, repo_name, private=True, org_id=None):
     found = _codeup_find_repo(token, resolved_org, repo_name)
     if found is not None:
         return resolved_org, found
-    org_q = urllib.parse.quote(resolved_org, safe="")
-    url = f"{PLATFORM_SPECS['codeup']['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories"
+    url = _codeup_repos_base_url(resolved_org)
     body = {
         "name": repo_name,
         "path": repo_name,
@@ -1832,7 +1866,7 @@ def derive_owner(platform, token):
     if platform == "gitee":
         status, data = _request_json(spec["user_api"].format(token=urllib.parse.quote(token)))
     elif platform == "codeup":
-        status, data = _codeup_request("GET", spec["user_api"], token)
+        status, data = _codeup_request("GET", _codeup_user_url(), token)
         if status == 200 and isinstance(data, dict):
             user_val = data.get("username") or data.get("name") or data.get("id")
             if user_val:
@@ -3181,11 +3215,11 @@ def list_managed_repos(platform, token, scope="personal", enterprise=None):
     records = []
     if platform == "codeup":
         org_id = _codeup_resolve_org_id(token, enterprise)
-        org_q = urllib.parse.quote(org_id, safe="")
+        repos_base = _codeup_repos_base_url(org_id)
         page = 1
         while page <= 10:
             url = (
-                f"{spec['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories"
+                f"{repos_base}"
                 f"?page={page}&perPage=100&orderBy=last_activity_at&sort=desc"
             )
             status, data = _codeup_request("GET", url, token)
@@ -3506,9 +3540,8 @@ def set_managed_repo_visibility(platform, token, owner, repo_name, private):
         repo_dict = _codeup_find_repo(token, org_id, repo_name)
         if repo_dict is None or not repo_dict.get("id"):
             raise GitError(f"未找到阿里云效 Codeup 仓库：{repo_name}")
-        org_q = urllib.parse.quote(org_id, safe="")
         repo_id = urllib.parse.quote(str(repo_dict["id"]), safe="")
-        url = f"{spec['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories/{repo_id}"
+        url = f"{_codeup_repos_base_url(org_id)}/{repo_id}"
         status, data = _codeup_request(
             "PUT", url, token, body={"visibility": "private" if private else "internal"}
         )
@@ -3555,9 +3588,8 @@ def delete_managed_repo(platform, token, owner, repo_name):
         repo_dict = _codeup_find_repo(token, org_id, repo_name)
         if repo_dict is None or not repo_dict.get("id"):
             raise GitError(f"未找到阿里云效 Codeup 仓库：{repo_name}")
-        org_q = urllib.parse.quote(org_id, safe="")
         repo_id = urllib.parse.quote(str(repo_dict["id"]), safe="")
-        url = f"{spec['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories/{repo_id}"
+        url = f"{_codeup_repos_base_url(org_id)}/{repo_id}"
         status, data = _codeup_request("DELETE", url, token)
         if status not in (200, 202, 204):
             raise GitError(
@@ -7964,7 +7996,7 @@ class GitGui(tk.Tk):
         codeup_token.insert(0, codeup.get("token", ""))
         codeup_token.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
         row += 1
-        ttk.Label(frame, text="组织 ID（可选）").grid(
+        ttk.Label(frame, text="组织域名/ID").grid(
             row=row, column=0, sticky="w", padx=(0, 6), pady=3
         )
         codeup_org = ttk.Entry(frame, width=42)
