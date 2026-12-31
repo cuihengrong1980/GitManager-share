@@ -89,6 +89,13 @@ PLATFORM_SPECS = {
         "create_api": "https://api.github.com/user/repos",
         "list_api": "https://api.github.com/user/repos?per_page=100&affiliation=owner,collaborator,organization_member",
     },
+    "codeup": {
+        "label": "阿里云效 Codeup",
+        "host": "codeup.aliyun.com",
+        "api_base": "https://openapi-rdc.aliyuncs.com",
+        "user_api": "https://openapi-rdc.aliyuncs.com/oapi/v1/platform/user",
+        "orgs_api": "https://openapi-rdc.aliyuncs.com/oapi/v1/platform/organizations",
+    },
 }
 
 
@@ -697,12 +704,31 @@ def normalize_remote_config(config):
             entry["backup_enterprise"] = _to_bool(
                 entry.get("backup_enterprise"), bool(enterprise)
             )
+        elif platform == "codeup":
+            entry["enterprise"] = ""
+            entry["org_id"] = parse_codeup_org_value(entry.get("org_id"))
+            entry["clone_user"] = str(entry.get("clone_user") or "").strip()
+            entry["clone_password"] = str(entry.get("clone_password") or "").strip()
+            entry["backup"] = _to_bool(entry.get("backup"), bool(token))
         else:
             entry["enterprise"] = ""
             entry["owner"] = parse_github_owner_value(entry.get("owner"))
             entry["backup"] = _to_bool(entry.get("backup"), bool(token))
         normalized[platform] = entry
     return normalized
+
+
+def parse_codeup_org_value(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        parsed = urllib.parse.urlparse(text)
+        text = parsed.path
+    text = text.strip("/")
+    if text.lower().startswith("codeup.aliyun.com/"):
+        text = text.split("/", 1)[1].strip("/")
+    return text.split("/", 1)[0].strip()
 
 
 def parse_github_owner_value(value):
@@ -720,7 +746,14 @@ def parse_github_owner_value(value):
 
 def parse_remote_token_text(text):
     raw = {
-        platform: {"token": "", "enterprise": "", "owner": ""}
+        platform: {
+            "token": "",
+            "enterprise": "",
+            "owner": "",
+            "org_id": "",
+            "clone_user": "",
+            "clone_password": "",
+        }
         for platform in PLATFORM_SPECS
     }
     for raw_line in text.splitlines():
@@ -749,6 +782,14 @@ def parse_remote_token_text(text):
             raw["github"]["owner"] = value
         elif key == "github_backup":
             raw["github"]["backup"] = _to_bool(value)
+        elif key in ("codeup_org", "codeup_org_id"):
+            raw["codeup"]["org_id"] = value
+        elif key == "codeup_clone_user":
+            raw["codeup"]["clone_user"] = value
+        elif key == "codeup_clone_password":
+            raw["codeup"]["clone_password"] = value
+        elif key == "codeup_backup":
+            raw["codeup"]["backup"] = _to_bool(value)
         elif key.endswith("_enterprise"):
             platform = key[: -len("_enterprise")]
             if platform in PLATFORM_SPECS:
@@ -764,9 +805,10 @@ def _remember_secret_tokens(config):
         return
     for platform in PLATFORM_SPECS:
         entry = config.get(platform) or {}
-        token = str(entry.get("token") or "").strip()
-        if token:
-            _KNOWN_SECRET_TOKENS.add(token)
+        for field in ("token", "clone_password"):
+            secret = str(entry.get(field) or "").strip()
+            if secret:
+                _KNOWN_SECRET_TOKENS.add(secret)
 
 
 class _DATA_BLOB(ctypes.Structure):
@@ -1563,7 +1605,12 @@ def remote_repo_cache_path(platform, source_scope, source_owner, source_name):
 
 def _api_error(platform, status, data):
     if isinstance(data, dict):
-        message = data.get("message") or data.get("error_description")
+        message = (
+            data.get("message")
+            or data.get("errorMessage")
+            or data.get("error_description")
+            or data.get("errorCode")
+        )
         if not message:
             error = data.get("error")
             if isinstance(error, dict):
@@ -1623,10 +1670,177 @@ def _github_request(method, url, token, body=None, timeout=30):
     return _request_json(url, method=method, data=data, headers=headers, timeout=timeout)
 
 
+def _codeup_request(method, url, token, body=None, timeout=30):
+    headers = {
+        "x-yunxiao-token": token,
+        "Accept": "application/json",
+        "User-Agent": "GitManager",
+    }
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    return _request_json(url, method=method, data=data, headers=headers, timeout=timeout)
+
+
+def _codeup_resolve_org_id(token, org_id=None):
+    explicit = parse_codeup_org_value(org_id)
+    if explicit:
+        return explicit
+    try:
+        cfg_org = parse_codeup_org_value((load_remote_config().get("codeup") or {}).get("org_id"))
+        if cfg_org:
+            return cfg_org
+    except Exception:
+        pass
+    status, data = _codeup_request("GET", PLATFORM_SPECS["codeup"]["user_api"], token)
+    if status == 200 and isinstance(data, dict):
+        last_org = str(data.get("lastOrganization") or "").strip()
+        if last_org:
+            return last_org
+    status, data = _codeup_request("GET", PLATFORM_SPECS["codeup"]["orgs_api"], token)
+    if status == 200 and isinstance(data, list) and data:
+        first = data[0] if isinstance(data[0], dict) else {}
+        first_id = str(first.get("id") or first.get("organizationId") or "").strip()
+        if first_id:
+            return first_id
+    raise GitError(
+        _api_error("codeup", status, data)
+        or "未能自动获取阿里云效组织 ID，请在“远端设置...”中手动填写组织 ID。"
+    )
+
+
+def _codeup_git_credentials(token, clone_user=None, clone_password=None):
+    entry = (load_remote_config().get("codeup") or {})
+    user = str(clone_user if clone_user is not None else entry.get("clone_user") or "").strip()
+    secret = str(clone_password if clone_password is not None else entry.get("clone_password") or "").strip()
+    if not user:
+        user = derive_owner("codeup", token)
+    if not secret:
+        secret = token
+    _KNOWN_SECRET_TOKENS.add(secret)
+    return user, secret
+
+
+def _codeup_repo_http_url(repo_dict, org_id, repo_name):
+    raw_url = ""
+    if isinstance(repo_dict, dict):
+        raw_url = str(
+            repo_dict.get("httpUrlToRepo")
+            or repo_dict.get("http_url_to_repo")
+            or repo_dict.get("webUrl")
+            or ""
+        ).strip()
+    if raw_url:
+        parsed = urllib.parse.urlparse(raw_url)
+        host = parsed.netloc.split("@")[-1] or PLATFORM_SPECS["codeup"]["host"]
+        path = parsed.path.rstrip("/")
+        if not path.endswith(".git"):
+            path += ".git"
+        return f"https://{host}{path}", host
+    host = PLATFORM_SPECS["codeup"]["host"]
+    return f"https://{host}/{org_id}/{repo_name}.git", host
+
+
+def _codeup_git_auth(token, repo_dict, org_id, repo_name):
+    clean_url, host = _codeup_repo_http_url(repo_dict, org_id, repo_name)
+    git_user, git_secret = _codeup_git_credentials(token)
+    if _git_supports_config_env():
+        basic_raw = f"{git_user}:{git_secret}".encode("utf-8")
+        basic_b64 = base64.b64encode(basic_raw).decode("ascii")
+        extra_env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic_b64}",
+        }
+        return clean_url, extra_env
+    parsed = urllib.parse.urlparse(clean_url)
+    quoted_user = urllib.parse.quote(git_user, safe="")
+    quoted_secret = urllib.parse.quote(git_secret, safe="")
+    return f"https://{quoted_user}:{quoted_secret}@{host}{parsed.path}", {}
+
+
+def _codeup_find_repo(token, org_id, repo_name):
+    org_q = urllib.parse.quote(str(org_id), safe="")
+    target_lower = str(repo_name or "").strip().lower()
+    base = f"{PLATFORM_SPECS['codeup']['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories"
+    page = 1
+    while page <= 5:
+        url = f"{base}?search={urllib.parse.quote(repo_name)}&page={page}&perPage=100"
+        status, data = _codeup_request("GET", url, token)
+        if status != 200 or not isinstance(data, list):
+            if status != 200 and page == 1:
+                raise GitError(
+                    _api_error("codeup", status, data)
+                    or f"查询阿里云效 Codeup 仓库失败（HTTP {status}）。"
+                )
+            break
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            r_name = str(item.get("name") or "").strip()
+            r_path = str(item.get("path") or "").strip()
+            r_full = str(item.get("pathWithNamespace") or item.get("path_with_namespace") or "").strip()
+            if (
+                r_path.lower() == target_lower
+                or r_name.lower() == target_lower
+                or r_full.lower() == target_lower
+                or r_full.lower().endswith("/" + target_lower)
+            ):
+                return item
+        if len(data) < 100:
+            break
+        page += 1
+    return None
+
+
+def _codeup_is_private(data):
+    if not isinstance(data, dict):
+        return True
+    vis = str(data.get("visibility") or data.get("visibilityLevel") or "").strip().lower()
+    if vis in ("private", "0"):
+        return True
+    if vis in ("internal", "public", "10", "20"):
+        return False
+    return True
+
+
+def ensure_codeup_repo(token, repo_name, private=True, org_id=None):
+    resolved_org = _codeup_resolve_org_id(token, org_id)
+    found = _codeup_find_repo(token, resolved_org, repo_name)
+    if found is not None:
+        return resolved_org, found
+    org_q = urllib.parse.quote(resolved_org, safe="")
+    url = f"{PLATFORM_SPECS['codeup']['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories"
+    body = {
+        "name": repo_name,
+        "path": repo_name,
+        "description": "GitManager 自动备份",
+        "visibility": "private" if private else "internal",
+    }
+    status, data = _codeup_request("POST", url, token, body=body)
+    if status in (200, 201) and isinstance(data, dict):
+        return resolved_org, data
+    raise GitError(
+        _api_error("codeup", status, data)
+        or f"创建阿里云效 Codeup 仓库失败（HTTP {status}）。"
+    )
+
+
 def derive_owner(platform, token):
     spec = PLATFORM_SPECS[platform]
     if platform == "gitee":
         status, data = _request_json(spec["user_api"].format(token=urllib.parse.quote(token)))
+    elif platform == "codeup":
+        status, data = _codeup_request("GET", spec["user_api"], token)
+        if status == 200 and isinstance(data, dict):
+            user_val = data.get("username") or data.get("name") or data.get("id")
+            if user_val:
+                return str(user_val)
+        raise GitError(
+            _api_error(platform, status, data)
+            or f"无法通过令牌获取 {spec['label']} 用户信息，请检查令牌。"
+        )
     else:
         status, data = _github_request("GET", spec["user_api"], token)
     if status != 200 or not isinstance(data, dict) or not data.get("login"):
@@ -1870,6 +2084,15 @@ def build_backup_targets(config):
             targets.append(("github", label, github_owner or None, None))
         else:
             errors.append("已勾选 GitHub 备份，但未填写 GitHub 令牌。")
+    codeup = config.get("codeup") or {}
+    codeup_token = str(codeup.get("token") or "").strip()
+    codeup_org = parse_codeup_org_value(codeup.get("org_id"))
+    if _to_bool(codeup.get("backup"), bool(codeup_token)):
+        if codeup_token:
+            label = f"组织 {codeup_org}" if codeup_org else ""
+            targets.append(("codeup", label, codeup_org or None, None))
+        else:
+            errors.append("已勾选阿里云效 Codeup 备份，但未填写令牌。")
     return targets, errors
 
 
@@ -2473,6 +2696,15 @@ def fetch_repos_for_targets(targets, config):
                     if name and name.lower() not in seen:
                         seen.add(name.lower())
                         names.append(name)
+            elif platform == "codeup":
+                records = list_managed_repos(
+                    platform, token, scope="enterprise", enterprise=target_owner
+                )
+                for rec in records:
+                    name = str(rec.get("path") or rec.get("name") or "").strip()
+                    if name and name.lower() not in seen:
+                        seen.add(name.lower())
+                        names.append(name)
             else:
                 records = list_managed_repos(platform, token, scope="personal")
                 me = derive_owner(platform, token)
@@ -2566,23 +2798,27 @@ def push_project_subdir_to_remote(
     if oversized:
         raise GitError(oversized_files_message(oversized))
     username = None
-    if owner:
-        owner = owner.strip().strip("/")
-        if platform == "github":
-            owner = ensure_github_target_repo(token, repo_name, owner, private)
-        else:
-            owner = ensure_enterprise_remote_repo(platform, token, repo_name, owner, host)
-        username = derive_owner(platform, token)
+    if platform == "codeup":
+        owner, repo_dict = ensure_codeup_repo(token, repo_name, private=private, org_id=owner)
+        url, auth_env = _codeup_git_auth(token, repo_dict, owner, repo_name)
     else:
-        owner = ensure_remote_repo(platform, token, repo_name, private)
-    url, auth_env = _remote_git_auth(
-        platform,
-        owner,
-        token,
-        repo_name,
-        host=host,
-        username=username,
-    )
+        if owner:
+            owner = owner.strip().strip("/")
+            if platform == "github":
+                owner = ensure_github_target_repo(token, repo_name, owner, private)
+            else:
+                owner = ensure_enterprise_remote_repo(platform, token, repo_name, owner, host)
+            username = derive_owner(platform, token)
+        else:
+            owner = ensure_remote_repo(platform, token, repo_name, private)
+        url, auth_env = _remote_git_auth(
+            platform,
+            owner,
+            token,
+            repo_name,
+            host=host,
+            username=username,
+        )
     git_executable = find_git_executable()
     if git_executable is None:
         raise GitError("找不到 Git。请安装 Git，或将便携版 Git 放到工程目录下的 tools\\git。")
@@ -2792,23 +3028,27 @@ def push_project_to_remote(
     if oversized:
         raise GitError(oversized_files_message(oversized))
     username = None
-    if owner:
-        owner = owner.strip().strip("/")
-        if platform == "github":
-            owner = ensure_github_target_repo(token, repo_name, owner, private)
-        else:
-            owner = ensure_enterprise_remote_repo(platform, token, repo_name, owner, host)
-        username = derive_owner(platform, token)
+    if platform == "codeup":
+        owner, repo_dict = ensure_codeup_repo(token, repo_name, private=private, org_id=owner)
+        url, auth_env = _codeup_git_auth(token, repo_dict, owner, repo_name)
     else:
-        owner = ensure_remote_repo(platform, token, repo_name, private)
-    url, auth_env = _remote_git_auth(
-        platform,
-        owner,
-        token,
-        repo_name,
-        host=host,
-        username=username,
-    )
+        if owner:
+            owner = owner.strip().strip("/")
+            if platform == "github":
+                owner = ensure_github_target_repo(token, repo_name, owner, private)
+            else:
+                owner = ensure_enterprise_remote_repo(platform, token, repo_name, owner, host)
+            username = derive_owner(platform, token)
+        else:
+            owner = ensure_remote_repo(platform, token, repo_name, private)
+        url, auth_env = _remote_git_auth(
+            platform,
+            owner,
+            token,
+            repo_name,
+            host=host,
+            username=username,
+        )
     git_executable = find_git_executable()
     if git_executable is None:
         raise GitError(
@@ -2907,6 +3147,12 @@ def push_project_to_remote(
 
 def list_remote_repos(platform, token):
     spec = PLATFORM_SPECS[platform]
+    if platform == "codeup":
+        records = list_managed_repos(platform, token, scope="enterprise")
+        return sorted(
+            (rec.get("path") or rec.get("name") for rec in records if rec.get("name") or rec.get("path")),
+            key=str.casefold,
+        )
     if platform == "gitee":
         status, data = _request_json(
             spec["list_api"].format(token=urllib.parse.quote(token))
@@ -2933,6 +3179,52 @@ def list_remote_repos(platform, token):
 def list_managed_repos(platform, token, scope="personal", enterprise=None):
     spec = PLATFORM_SPECS[platform]
     records = []
+    if platform == "codeup":
+        org_id = _codeup_resolve_org_id(token, enterprise)
+        org_q = urllib.parse.quote(org_id, safe="")
+        page = 1
+        while page <= 10:
+            url = (
+                f"{spec['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories"
+                f"?page={page}&perPage=100&orderBy=last_activity_at&sort=desc"
+            )
+            status, data = _codeup_request("GET", url, token)
+            if status != 200:
+                raise GitError(
+                    _api_error(platform, status, data)
+                    or f"获取阿里云效 Codeup 仓库列表失败（HTTP {status}）。"
+                )
+            if not isinstance(data, list):
+                break
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or item.get("path") or "").strip()
+                path_val = str(item.get("path") or name).strip()
+                if not name:
+                    continue
+                raw_size = item.get("size")
+                size_bytes = int(raw_size) * 1024 * 1024 if isinstance(raw_size, (int, float)) else None
+                records.append(
+                    {
+                        "platform": platform,
+                        "scope": "enterprise",
+                        "owner": org_id,
+                        "name": name,
+                        "path": path_val,
+                        "repo_id": item.get("id"),
+                        "http_url": item.get("httpUrlToRepo") or item.get("http_url_to_repo") or "",
+                        "private": _codeup_is_private(item),
+                        "default_branch": item.get("defaultBranch") or item.get("default_branch") or "main",
+                        "size_bytes": size_bytes,
+                        "updated_at": item.get("lastActivityAt") or item.get("updatedAt") or item.get("updated_at") or "",
+                    }
+                )
+            if len(data) < 100:
+                break
+            page += 1
+        return sorted(records, key=lambda item: item["name"].casefold())
+
     if platform == "gitee":
         if scope == "enterprise":
             owner = str(enterprise or "").strip().strip("/")
@@ -3188,6 +3480,11 @@ def create_managed_repo(platform, token, scope, enterprise, repo_name, private):
             _api_error(platform, status, data)
             or f"创建 Gitee 仓库失败（HTTP {status}）。"
         )
+    if platform == "codeup":
+        _org_id, _created = ensure_codeup_repo(
+            token, repo_name, private=private, org_id=enterprise
+        )
+        return
     status, data = _github_request(
         "POST",
         PLATFORM_SPECS["github"]["create_api"],
@@ -3204,6 +3501,23 @@ def create_managed_repo(platform, token, scope, enterprise, repo_name, private):
 
 def set_managed_repo_visibility(platform, token, owner, repo_name, private):
     spec = PLATFORM_SPECS[platform]
+    if platform == "codeup":
+        org_id = _codeup_resolve_org_id(token, owner)
+        repo_dict = _codeup_find_repo(token, org_id, repo_name)
+        if repo_dict is None or not repo_dict.get("id"):
+            raise GitError(f"未找到阿里云效 Codeup 仓库：{repo_name}")
+        org_q = urllib.parse.quote(org_id, safe="")
+        repo_id = urllib.parse.quote(str(repo_dict["id"]), safe="")
+        url = f"{spec['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories/{repo_id}"
+        status, data = _codeup_request(
+            "PUT", url, token, body={"visibility": "private" if private else "internal"}
+        )
+        if status not in (200, 201, 204):
+            raise GitError(
+                _api_error(platform, status, data)
+                or f"修改阿里云效仓库可见性失败（HTTP {status}）。"
+            )
+        return
     repo_api = spec["repo_api"].format(
         owner=owner,
         repo=repo_name,
@@ -3236,6 +3550,21 @@ def set_managed_repo_visibility(platform, token, owner, repo_name, private):
 
 def delete_managed_repo(platform, token, owner, repo_name):
     spec = PLATFORM_SPECS[platform]
+    if platform == "codeup":
+        org_id = _codeup_resolve_org_id(token, owner)
+        repo_dict = _codeup_find_repo(token, org_id, repo_name)
+        if repo_dict is None or not repo_dict.get("id"):
+            raise GitError(f"未找到阿里云效 Codeup 仓库：{repo_name}")
+        org_q = urllib.parse.quote(org_id, safe="")
+        repo_id = urllib.parse.quote(str(repo_dict["id"]), safe="")
+        url = f"{spec['api_base']}/oapi/v1/codeup/organizations/{org_q}/repositories/{repo_id}"
+        status, data = _codeup_request("DELETE", url, token)
+        if status not in (200, 202, 204):
+            raise GitError(
+                _api_error(platform, status, data)
+                or f"删除阿里云效仓库失败（HTTP {status}）。"
+            )
+        return
     repo_api = spec["repo_api"].format(
         owner=owner,
         repo=repo_name,
@@ -3408,14 +3737,19 @@ def clone_remote_repo_copy(
     if not re.fullmatch(r"[A-Za-z0-9._-]+", target_name):
         raise GitError("新仓库名只能包含字母、数字、点、下划线、短横线。")
     auth_user = derive_owner(platform, token)
-    source_url, source_auth_env = _remote_git_auth(
-        platform,
-        source_owner,
-        token,
-        source_name,
-        host=None,
-        username=auth_user,
-    )
+    if platform == "codeup":
+        src_org = _codeup_resolve_org_id(token, source_owner)
+        src_repo = _codeup_find_repo(token, src_org, source_name)
+        source_url, source_auth_env = _codeup_git_auth(token, src_repo, src_org, source_name)
+    else:
+        source_url, source_auth_env = _remote_git_auth(
+            platform,
+            source_owner,
+            token,
+            source_name,
+            host=None,
+            username=auth_user,
+        )
     git_executable = find_git_executable()
     if git_executable is None:
         raise GitError(
@@ -3523,7 +3857,12 @@ def clone_remote_repo_copy(
             remove_tree_quiet(temp_clone_root)
             temp_clone_root = None
 
-        if target_scope == "enterprise":
+        if platform == "codeup":
+            target_owner = _codeup_resolve_org_id(token, target_enterprise or source_owner)
+            target_host = PLATFORM_SPECS["codeup"]["host"]
+            create_scope = "enterprise"
+            create_enterprise = target_owner
+        elif target_scope == "enterprise":
             if platform != "gitee" or not target_enterprise:
                 raise GitError("目标企业空间未配置。")
             target_owner = target_enterprise
@@ -3560,14 +3899,18 @@ def clone_remote_repo_copy(
                 private=True,
             )
 
-        target_url, target_auth_env = _remote_git_auth(
-            platform,
-            target_owner,
-            token,
-            target_name,
-            host=target_host,
-            username=auth_user,
-        )
+        if platform == "codeup":
+            tgt_repo = _codeup_find_repo(token, target_owner, target_name)
+            target_url, target_auth_env = _codeup_git_auth(token, tgt_repo, target_owner, target_name)
+        else:
+            target_url, target_auth_env = _remote_git_auth(
+                platform,
+                target_owner,
+                token,
+                target_name,
+                host=target_host,
+                username=auth_user,
+            )
         push_result = subprocess.run(
             [
                 git_executable,
@@ -3624,6 +3967,15 @@ def format_repo_time(value):
 
 def get_remote_repo_public_state(platform, token, owner, repo_name):
     spec = PLATFORM_SPECS[platform]
+    if platform == "codeup":
+        try:
+            org_id = _codeup_resolve_org_id(token, owner)
+            found = _codeup_find_repo(token, org_id, repo_name)
+            if found is not None:
+                return True, not _codeup_is_private(found)
+        except GitError:
+            pass
+        return False, False
     repo_api = spec["repo_api"].format(
         owner=owner,
         repo=repo_name,
@@ -4237,14 +4589,22 @@ def clone_remote_repo(
     subdir="",
 ):
     global LAST_DOWNLOAD_TARGET, LAST_DOWNLOAD_REPO, LAST_DOWNLOAD_PLATFORM
-    auth_user = derive_owner(platform, token)
-    if "/" in str(repo_name):
-        owner, repo_name = str(repo_name).split("/", 1)
-        owner = owner.strip()
-        repo_name = repo_name.strip()
+    if platform == "codeup":
+        org_id = _codeup_resolve_org_id(token)
+        repo_dict = _codeup_find_repo(token, org_id, repo_name)
+        if repo_dict is None:
+            raise GitError(f"在阿里云效 Codeup 组织“{org_id}”中未找到仓库“{repo_name}”。")
+        owner = org_id
+        url, auth_env = _codeup_git_auth(token, repo_dict, org_id, repo_name)
     else:
-        owner = auth_user
-    url, auth_env = _remote_git_auth(platform, owner, token, repo_name, username=auth_user)
+        auth_user = derive_owner(platform, token)
+        if "/" in str(repo_name):
+            owner, repo_name = str(repo_name).split("/", 1)
+            owner = owner.strip()
+            repo_name = repo_name.strip()
+        else:
+            owner = auth_user
+        url, auth_env = _remote_git_auth(platform, owner, token, repo_name, username=auth_user)
     git_executable = find_git_executable()
     if git_executable is None:
         raise GitError(
@@ -4856,7 +5216,7 @@ class GitGui(tk.Tk):
         )
         self.delete_all_button.pack(side="right", padx=(0, 8))
 
-        remote_frame = ttk.LabelFrame(right_inner, text="远端备份（Gitee / GitHub）", style="Section.TLabelframe")
+        remote_frame = ttk.LabelFrame(right_inner, text="远端备份（Gitee / GitHub / 阿里云效）", style="Section.TLabelframe")
         remote_frame.pack(fill="x", pady=(6, 0))
         ttk.Label(
             remote_frame,
@@ -6318,6 +6678,10 @@ class GitGui(tk.Tk):
 
         def platform_scopes(platform):
             entry = config.get(platform) or {}
+            if platform == "codeup":
+                org_val = parse_codeup_org_value(entry.get("org_id"))
+                label = f"组织空间 {org_val}" if org_val else "默认组织"
+                return [("enterprise", label, org_val or None)]
             scopes = [("personal", "个人空间", None)]
             if platform == "gitee":
                 enterprise_value = str(entry.get("enterprise") or "").strip()
@@ -7487,6 +7851,12 @@ class GitGui(tk.Tk):
                     if entry.get("backup_enterprise") and enterprise:
                         selected.append("企业空间")
                     detail += "；备份目标：" + ("、".join(selected) if selected else "未勾选")
+            elif platform == "codeup":
+                if enabled:
+                    org_val = parse_codeup_org_value(entry.get("org_id"))
+                    if org_val:
+                        detail += f"（组织：{org_val}）"
+                    detail += "；备份：" + ("是" if entry.get("backup") else "否")
             elif enabled:
                 gh_owner = parse_github_owner_value(entry.get("owner"))
                 if gh_owner:
@@ -7505,6 +7875,7 @@ class GitGui(tk.Tk):
         config = load_remote_config()
         gitee = config.get("gitee") or {}
         github = config.get("github") or {}
+        codeup = config.get("codeup") or {}
 
         dialog = tk.Toplevel(self)
         dialog.title("远端设置")
@@ -7582,6 +7953,48 @@ class GitGui(tk.Tk):
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 3))
         row += 1
 
+        ttk.Label(frame, text="阿里云效 Codeup", style="Section.TLabelframe.Label").grid(
+            row=row, column=0, columnspan=3, sticky="w", pady=(10, 4)
+        )
+        row += 1
+        ttk.Label(frame, text="个人访问令牌").grid(
+            row=row, column=0, sticky="w", padx=(0, 6), pady=3
+        )
+        codeup_token = ttk.Entry(frame, width=42, show="*")
+        codeup_token.insert(0, codeup.get("token", ""))
+        codeup_token.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+        row += 1
+        ttk.Label(frame, text="组织 ID（可选）").grid(
+            row=row, column=0, sticky="w", padx=(0, 6), pady=3
+        )
+        codeup_org = ttk.Entry(frame, width=42)
+        codeup_org.insert(0, str(codeup.get("org_id") or ""))
+        codeup_org.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+        row += 1
+        ttk.Label(frame, text="克隆账号（可选）").grid(
+            row=row, column=0, sticky="w", padx=(0, 6), pady=3
+        )
+        codeup_clone_user = ttk.Entry(frame, width=42)
+        codeup_clone_user.insert(0, str(codeup.get("clone_user") or ""))
+        codeup_clone_user.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+        row += 1
+        ttk.Label(frame, text="克隆密码（可选）").grid(
+            row=row, column=0, sticky="w", padx=(0, 6), pady=3
+        )
+        codeup_clone_password = ttk.Entry(frame, width=42, show="*")
+        codeup_clone_password.insert(0, str(codeup.get("clone_password") or ""))
+        codeup_clone_password.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+        row += 1
+        codeup_backup = tk.BooleanVar(
+            value=bool(codeup.get("backup", bool(codeup.get("token"))))
+        )
+        ttk.Checkbutton(
+            frame,
+            text="备份到阿里云效 Codeup",
+            variable=codeup_backup,
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 3))
+        row += 1
+
         temp_mode_var = tk.BooleanVar(value=is_temporary_remote_mode())
         ttk.Checkbutton(
             frame,
@@ -7593,10 +8006,10 @@ class GitGui(tk.Tk):
         ttk.Label(
             frame,
             text=f"存储：{remote_storage_mode_label()}\n"
-            "令牌加密保存，不写入工程仓库；GitHub 目标空间填导师/组织名，留空用自己账号。",
+            "令牌加密保存；Codeup 组织 ID 与克隆账号/密码留空时自动尝试用令牌识别。",
             foreground=HINT_COLOR,
             font=HINT_FONT,
-            wraplength=420,
+            wraplength=440,
             justify="left",
         ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 0))
         row += 1
@@ -7616,6 +8029,13 @@ class GitGui(tk.Tk):
                     "token": github_token.get().strip(),
                     "owner": parse_github_owner_value(github_owner.get()),
                     "backup": bool(github_backup.get()),
+                },
+                "codeup": {
+                    "token": codeup_token.get().strip(),
+                    "org_id": parse_codeup_org_value(codeup_org.get()),
+                    "clone_user": codeup_clone_user.get().strip(),
+                    "clone_password": codeup_clone_password.get().strip(),
+                    "backup": bool(codeup_backup.get()),
                 },
             }
 
